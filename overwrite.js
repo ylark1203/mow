@@ -188,6 +188,13 @@ function main(config) {
   const US_POLICY_REGEX =
     /(?:🇺🇸|美国|美國|United\s*States|America|\bUSA?\b)/i;
 
+  // 用于识别旧配置中的「国内直连」类策略组，例如“🇨🇳 国内直连”“🎯 全球直连”。
+  // 这类分组被精简掉后，引用它的规则必须回落到 DIRECT：改写成 🚀 Proxies 会把
+  // 国内流量送进代理节点，而 .cn 站点普遍拒绝境外 IP，表现为“网站打不开”。
+  // 用 \bcn\b 而不是 /cn/i，避免误伤“CN2 GIA”这类线路名。
+  const DIRECT_POLICY_REGEX =
+    /(?:国内|大陆|境内|直连|domestic|mainland|direct|\bcn\b)/i;
+
   // 用于识别订阅中的前置/中转/跳板分组。
   // 名称命中只是弱证据：还会要求该分组没有被任何规则引用，
   // 否则机场把总策略组命名为“中转专线”时，全部节点会被误判为入口节点。
@@ -515,6 +522,12 @@ function main(config) {
       // 前置/中转分组不是机场主分组，不参与评分。
       if (relayGroupNames.has(group.name)) continue;
 
+      // 国内直连类分组也不是机场主分组。
+      // 订阅里国内规则往往比主分组被引用得更多（GEOIP,CN、各类国内域名各一条），
+      // 若按引用次数评分就会把“🎯 全球直连”误判成机场主分组，
+      // 随后所有国内规则被改写成 🚀 Proxies，表现为 .cn 网站全部打不开。
+      if (DIRECT_POLICY_REGEX.test(group.name)) continue;
+
       const reachableCount = collectReachableNodes(group.name).size;
       const providerCount = Array.isArray(group.use)
         ? group.use.length
@@ -565,6 +578,7 @@ function main(config) {
         policy === OTHERS_GROUP ||
         relayGroupNames.has(policy) ||
         builtinWrapperByName.has(policy) ||
+        DIRECT_POLICY_REGEX.test(policy) ||
         nodeNameSet.has(policy)
       ) {
         continue;
@@ -895,6 +909,11 @@ function main(config) {
       return US_GROUP;
     }
 
+    // 国内直连类分组被精简掉后，引用它的规则回落到 DIRECT。
+    if (DIRECT_POLICY_REGEX.test(policy)) {
+      return "DIRECT";
+    }
+
     // 引用已删除原策略组的规则改为“🚀 Proxies”。
     if (originalGroupNames.has(policy)) {
       return NODE_GROUP;
@@ -904,10 +923,54 @@ function main(config) {
     return policy;
   }
 
+  // 四个出口分组：国内规则一旦被改写到这里，说明原分组已被精简掉。
+  const PROXY_POLICY_NAMES = new Set([
+    NODE_GROUP,
+    US_GROUP,
+    FALLBACK_GROUP,
+    OTHERS_GROUP
+  ]);
+
+  // 取规则末段的出站策略名（已剥离 no-resolve 等后缀）。
+  function getRulePolicy(rule) {
+    const { value } = stripNoResolve(rule);
+    const index = value.lastIndexOf(",");
+    return index < 0 ? "" : value.slice(index + 1).trim();
+  }
+
+  // 国内归属 / 国内域名规则：GEOIP,CN、GEOSITE,cn 以及 .cn 后缀。
+  function isCnRouteRule(rule) {
+    if (isCnGeoRule(rule)) return true;
+    if (typeof rule !== "string") return false;
+
+    const parts = rule.split(",");
+    const type = (parts[0] || "").trim().toUpperCase();
+    const payload = (parts[1] || "").trim().toLowerCase();
+
+    if (type === "DOMAIN-SUFFIX") {
+      return payload === "cn" || payload.endsWith(".cn");
+    }
+    return false;
+  }
+
   function rewriteRoutingRule(rule, resolvePolicy) {
     // SUB-RULE 的语法是 SUB-RULE,<匹配条件>,<子规则名>，最后一项是子规则名而非出站策略。
     if (getRuleType(rule) === "SUB-RULE") return rule;
-    return rewriteRulePolicy(rule, resolvePolicy);
+
+    const nextRule = rewriteRulePolicy(rule, resolvePolicy);
+
+    // 国内规则被改写进代理分组，说明它原本指向的分组已被精简掉。
+    // 强制回落到 DIRECT：国内站点普遍拒绝境外 IP，走代理只会表现为“打不开”。
+    if (
+      isCnRouteRule(nextRule) &&
+      PROXY_POLICY_NAMES.has(getRulePolicy(nextRule))
+    ) {
+      const { value, suffix } = stripNoResolve(nextRule);
+      const index = value.lastIndexOf(",");
+      return `${value.slice(0, index)},DIRECT${suffix}`;
+    }
+
+    return nextRule;
   }
 
   function isMatchRule(rule) {
