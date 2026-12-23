@@ -24,6 +24,8 @@
  * - 常用国外网站（Google、YouTube、X、GitHub 等）走 🚀 Proxies；
  * - 注入 GFW 规则集（MetaCubeX meta-rules-dat，活跃维护），被墙网站统一走 🚀 Proxies，
  *   位置在订阅的「中国大陆直连」判断之前、MATCH 之前；
+ * - 在 GFW 规则集之后、GEOIP,CN 与 MATCH 之前补 .cn 等国内顶级后缀 DIRECT 兜底，
+ *   避免漏掉具体域名的 .cn 站点穿透 GEOIP 后落到 🐟 Others（被选成代理时走境外出口）；
  * - 删除旧 MATCH，统一追加 MATCH,🐟 Others；
  * - 重写被删除策略组的规则引用，并兼容 SUB-RULE；
  * - 开启 unified-delay、tcp-concurrent 和策略选择持久化。
@@ -112,6 +114,15 @@ function main(config) {
     // 360 AI（只匹配 AI 子域名，不直连整个 360.com）
     "ai.360.com"
   ];
+
+  // 国内顶级后缀直连兜底（改为 [] 可关闭）。
+  // 订阅只有 GEOIP,CN（或被客户端展开/合并规则时丢掉 DOMAIN-SUFFIX,cn、GEOSITE,cn）时，
+  // 解析到境外 IP 的 .cn 站点（海外服务器/CDN、文档镜像站）会穿透 GEOIP,CN 落到
+  // MATCH,🐟 Others；一旦 🐟 Others 被用户选成代理节点，这些站点就会经境外代理出口访问，
+  // 被目标站拒绝或限流（例如某些镜像站前置 Caddy 对机房代理 IP 返回 429）。
+  // 规则固定放在 gfw 规则集之后、GEOIP,CN 与 MATCH 之前：既保证 .cn 直连兜底，
+  // 又不误伤 GFW 列表里确实被墙的少数 .cn 域名（它们仍先命中 gfw 规则集走代理）。
+  const CN_DIRECT_SUFFIXES = ["cn"];
 
   // 常用国外网站的主站域名，统一走 🚀 Proxies，便于集中管理主力出口。
   // 未列出的国外网站仍会落到末尾的 MATCH 兜底规则，由 🐟 Others 接管。
@@ -1005,6 +1016,14 @@ function main(config) {
     (domain) => `DOMAIN-SUFFIX,${domain},DIRECT`
   );
 
+  // 国内顶级后缀兜底直连（如 .cn）：紧跟在 gfw 规则集之后，GEOIP,CN 与 MATCH 之前。
+  // 兼容客户端把订阅规则展开成具体域名后丢失 DOMAIN-SUFFIX,cn / GEOSITE,cn 的情况。
+  const cnTldDirectRules = CN_DIRECT_SUFFIXES.map((suffix) =>
+    String(suffix).trim().toLowerCase().replace(/^\.+/, "")
+  )
+    .filter(Boolean)
+    .map((suffix) => `DOMAIN-SUFFIX,${suffix},DIRECT`);
+
   // OpenAI 自有域名优先走美国节点，避免将通用第三方服务整站代理。
   const chatgptRules = [
     `DOMAIN-SUFFIX,chatgpt.com,${US_GROUP}`,
@@ -1095,7 +1114,8 @@ function main(config) {
     ...ipCheckRules,
     ...foreignCommonRules,
     ...githubRules,
-    gfwProxyRule
+    gfwProxyRule,
+    ...cnTldDirectRules
   ];
 
   const forcedRuleKeys = new Set(
@@ -1124,6 +1144,7 @@ function main(config) {
     ...githubRules,
     ...rulesBeforeCnGeo,
     gfwProxyRule,
+    ...cnTldDirectRules,
     ...rulesAfterCnGeo,
     `MATCH,${OTHERS_GROUP}`
   ];

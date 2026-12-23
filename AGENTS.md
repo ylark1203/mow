@@ -15,6 +15,7 @@
 - 为所有 proxy-provider 强制开启健康检查，并兼容订阅的驼峰 `healthCheck` 写法（内核只认中划线 `health-check`，两者并存时订阅自带的测速地址会被静默丢弃）。`lazy` 缺省由 `PROVIDER_HEALTH_CHECK_LAZY` 控制。
 - 重写路由规则中引用已删除策略组的策略名（兼容 `SUB-RULE` 与 `no-resolve` 后缀），删除旧 `MATCH` 规则并在末尾统一追加 `MATCH,🐟 Others`。`sub-rules` 内的策略（含其中的 `MATCH`）一并改写，否则会指向已删除分组导致内核拒绝加载。
 - **国内流量绝不能被改写进代理分组**：指向「国内直连」类分组的规则（名称命中 `DIRECT_POLICY_REGEX`）回落到 `DIRECT`；`GEOIP,CN` / `GEOSITE,cn` / `*.cn` 这类国内规则即使被改写进 `🚀 Proxies` 等分组，也会被强制拉回 `DIRECT`。`detectAirportGroup` 同样排除 `DIRECT_POLICY_REGEX` 命中的分组——订阅里国内规则往往比主分组被引用得更多（`GEOIP,CN`、各种国内域名各一条），按引用次数评分会把 `🎯 全球直连` 误判成机场主分组，随后全部国内规则改写成 `🚀 Proxies`，表现为「所有 .cn 网站打不开、无法正常加载」。`DIRECT_POLICY_REGEX` 用 `\bcn\b` 而非 `/cn/i`，避免误伤 `CN2 GIA` 这类线路名。
+- **`.cn` 顶级后缀兜底直连**：由 `CN_DIRECT_SUFFIXES`（默认 `["cn"]`，设为 `[]` 关闭）生成 `DOMAIN-SUFFIX,cn,DIRECT` 等规则，插入在 `gfw-mrs` 规则集**之后**、`GEOIP,CN` 与 `MATCH` **之前**，并纳入 `forcedRules` 按键去重。原因：部分订阅（或经客户端合并展开后）只有 `GEOIP,CN` 而没有 `DOMAIN-SUFFIX,cn` / `GEOSITE,cn`，解析到境外 IP 的 `.cn` 站点（海外镜像、海外 CDN）会穿透 `GEOIP,CN`（含 `no-resolve` 条目）落到 `MATCH,🐟 Others`；一旦用户把 `🐟 Others` 选成代理节点，这些站点就会走境外代理出口被拒/限流。放在 `gfw-mrs` 之后是为了让 GFW 列表里确实被墙的少数 `.cn` 域名仍优先命中代理。
 - 在中国大陆 AI 产品主站（DeepSeek、Kimi、豆包等）置顶 DIRECT 分流规则；ChatGPT/OpenAI 域名走 `🇺🇸 US`；常用测速网站与常用国外网站（`FOREIGN_COMMON_DOMAINS`：Google、YouTube、X 等）走 `🚀 Proxies`。
 - GitHub 单独用 `DOMAIN-KEYWORD,github`（`GITHUB_KEYWORD`）覆盖全部含 `github` 的域名，再补 `GITHUB_RELATED_DOMAINS`（`ghcr.io`、`vscode.dev`）。原因：Release 产物与 Issue/README 图片托管在 `github-production-*-asset-*.s3.amazonaws.com`，后缀规则命中不了；这些子资源落到 `🐟 Others`（首位 DIRECT）就会直连，浏览器一直等它们，表现为「GitHub 加载很慢、页面转圈」。
 - 注入 GFW 规则集（rule-provider 键名 `gfw-mrs`，引用活跃维护的 MetaCubeX meta-rules-dat `geosite/gfw.mrs`），被墙网站统一走 `🚀 Proxies`。`RULE-SET` 规则插到订阅的**第一条中国大陆归属判断之前**（`GEOIP,CN` / `GEOSITE,cn` 等）：被墙域名常解析到大陆 IP（CDN 回落），若 `GEOIP,CN,DIRECT` 先命中就会直连打不开；其余规则顺序不变，`MATCH` 仍在最后。覆写保留订阅自带的 rule-providers，注入键固定以保证幂等；旧版本的 `gfw` 键在 URL 一致时会被清理。只有 URL 命中 `RULE_PROVIDER_PROXY_HOSTS`（github / jsdelivr 等国内直连不稳的站点）的 http 类型 rule-providers 才加 `proxy: 🚀 Proxies`，国内镜像保持直连。
@@ -31,12 +32,12 @@
 
 `overwrite.js` 单文件按注释编号分为七个部分：
 
-1. 一、用户可调参数：策略组名称常量、`MANUAL_AIRPORT_GROUP`（机场总策略组手动指定）、`ENABLE_IPV6`、健康检查参数（含 `PROVIDER_HEALTH_CHECK_LAZY`）、中国大陆 AI 域名列表、`GITHUB_KEYWORD` / `GITHUB_RELATED_DOMAINS`、美国节点识别正则、国内直连分组识别正则 `DIRECT_POLICY_REGEX`、前置分组识别正则 `RELAY_GROUP_REGEX`、前置分组默认测速地址 `RELAY_HEALTH_CHECK_URL`、测速间隔 `RELAY_HEALTH_CHECK_INTERVAL`、`RELAY_URL_TEST_TOLERANCE`、`RELAY_GROUP_HIDDEN`、`RULE_PROVIDER_PROXY_HOSTS`。
+1. 一、用户可调参数：策略组名称常量、`MANUAL_AIRPORT_GROUP`（机场总策略组手动指定）、`ENABLE_IPV6`、健康检查参数（含 `PROVIDER_HEALTH_CHECK_LAZY`）、中国大陆 AI 域名列表、`CN_DIRECT_SUFFIXES`（国内顶级后缀直连兜底）、`GITHUB_KEYWORD` / `GITHUB_RELATED_DOMAINS`、美国节点识别正则、国内直连分组识别正则 `DIRECT_POLICY_REGEX`、前置分组识别正则 `RELAY_GROUP_REGEX`、前置分组默认测速地址 `RELAY_HEALTH_CHECK_URL`、测速间隔 `RELAY_HEALTH_CHECK_INTERVAL`、`RELAY_URL_TEST_TOLERANCE`、`RELAY_GROUP_HIDDEN`、`RULE_PROVIDER_PROXY_HOSTS`。
 2. 二、读取原始配置：解析 rules、proxies、proxy-groups、proxy-providers；**同名节点去重**；规则读取辅助（`getRuleType` / `stripNoResolve` / `extractPolicy`）与 `policyUsage`（策略被规则引用次数）也在此计算，供第四、六章复用。
 3. 三、为 provider 开启健康检查（含驼峰 `healthCheck` 归一化）。
 4. 四、识别机场原策略组（`detectAirportGroup`，含递归统计可达节点 `collectReachableNodes`；评分权重：规则引用次数 > `include-all` > provider 数 > 静态可达节点数）。
 5. 五、创建四个策略组并覆写 `config["proxy-groups"]`；含 `sanitizeMembers`（成员白名单，剔除内置策略与包装组）、`relayUrlTestGroups`、`auxGroups`。
-6. 六、重写规则策略引用并追加专用分流规则（`config.rules` 只在此处统一写入一次，勿拆分赋值）；`gfw` 规则集的插入位置由 `isCnGeoRule` 决定。
+6. 六、重写规则策略引用并追加专用分流规则（`config.rules` 只在此处统一写入一次，勿拆分赋值）；`gfw` 规则集的插入位置由 `isCnGeoRule` 决定，`CN_DIRECT_SUFFIXES` 规则紧跟在 `gfw` 规则集之后、`rulesAfterCnGeo` 之前。
 7. 七、通用性能与持久化优化（含 `config.ipv6`、`proxy-providers[].proxy` 的悬空引用改写，**不覆写 `config.dns`**，DNS 完全沿用订阅或客户端默认配置）。
 
 ## 开发与测试约定
