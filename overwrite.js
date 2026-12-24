@@ -26,6 +26,8 @@
  *   位置在订阅的「中国大陆直连」判断之前、MATCH 之前；
  * - 在 GFW 规则集之后、GEOIP,CN 与 MATCH 之前补 .cn 等国内顶级后缀 DIRECT 兜底，
  *   避免漏掉具体域名的 .cn 站点穿透 GEOIP 后落到 🐟 Others（被选成代理时走境外出口）；
+ * - EXTRA_DIRECT_DOMAINS 中的域名置顶 DIRECT：直连正常但经境外代理出口被目标站
+ *   拦截、限流或 TLS 握手超时的非 .cn 站点，不再落入 🐟 Others 走代理；
  * - 删除旧 MATCH，统一追加 MATCH,🐟 Others；
  * - 重写被删除策略组的规则引用，并兼容 SUB-RULE；
  * - 开启 unified-delay、tcp-concurrent 和策略选择持久化。
@@ -123,6 +125,17 @@ function main(config) {
   // 规则固定放在 gfw 规则集之后、GEOIP,CN 与 MATCH 之前：既保证 .cn 直连兜底，
   // 又不误伤 GFW 列表里确实被墙的少数 .cn 域名（它们仍先命中 gfw 规则集走代理）。
   const CN_DIRECT_SUFFIXES = ["cn"];
+
+  // 额外强制直连的域名列表（按 DOMAIN-SUFFIX 匹配主域名及全部子域名）。
+  // 用于「国内直连稳定且更快，但经境外代理出口被目标站防火墙拦截/限流或 TLS 握手超时」
+  // 的非 .cn 站点：它们不在 GFW 列表里，订阅也常未单独列出，会落到 MATCH,🐟 Others；
+  // 一旦 🐟 Others 被设为代理节点，就会从境外机房出口访问失败。
+  // 放在规则最前面（与 CN_AI_DOMAINS 同级），优先于订阅代理规则和 GFW 规则集。
+  // 同一产品的主站与 API 子域名建议保持同一出口，避免会话/Cookie 校验的来源 IP 不一致。
+  const EXTRA_DIRECT_DOMAINS = [
+    // Sonovault：主站 Cloudflare、API 直连 Hetzner 均正常，代理出口访问 api 子域 TLS 超时
+    "sonovault.now"
+  ];
 
   // 常用国外网站的主站域名，统一走 🚀 Proxies，便于集中管理主力出口。
   // 未列出的国外网站仍会落到末尾的 MATCH 兜底规则，由 🐟 Others 接管。
@@ -1016,6 +1029,11 @@ function main(config) {
     (domain) => `DOMAIN-SUFFIX,${domain},DIRECT`
   );
 
+  // 额外指定直连的域名：同样置顶 DIRECT，防止未列出的非 GFW 站点落入 🐟 Others 走代理。
+  const extraDirectRules = EXTRA_DIRECT_DOMAINS.map(
+    (domain) => `DOMAIN-SUFFIX,${domain},DIRECT`
+  );
+
   // 国内顶级后缀兜底直连（如 .cn）：紧跟在 gfw 规则集之后，GEOIP,CN 与 MATCH 之前。
   // 兼容客户端把订阅规则展开成具体域名后丢失 DOMAIN-SUFFIX,cn / GEOSITE,cn 的情况。
   const cnTldDirectRules = CN_DIRECT_SUFFIXES.map((suffix) =>
@@ -1109,6 +1127,7 @@ function main(config) {
 
   const forcedRules = [
     ...cnAiDirectRules,
+    ...extraDirectRules,
     ...chatgptRules,
     ...speedTestRules,
     ...ipCheckRules,
@@ -1137,6 +1156,7 @@ function main(config) {
   // 规则只在这里统一写入一次，避免后续赋值覆盖前面的专用规则。
   config.rules = [
     ...cnAiDirectRules,
+    ...extraDirectRules,
     ...chatgptRules,
     ...speedTestRules,
     ...ipCheckRules,
