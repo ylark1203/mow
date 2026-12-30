@@ -30,8 +30,10 @@
  *   拦截、限流或 TLS 握手超时的非 .cn 站点，不再落入 🐟 Others 走代理；
  * - 大陆 B 站主站/API/CDN 与 PCDN 域名/关键词同样置顶 DIRECT，避免专用分组被精简
  *   或 .com/.net 域名穿透 GEOIP,CN(no-resolve) 后走代理，导致视频/图片/直播加载失败；
+ * - 删除非前置分组时保留默认出口意图：国内直连组与默认直连服务组（首位 DIRECT）归 DIRECT，
+ *   ChatGPT/OpenAI 组与美国组归 🇺🇸 US，其余归 🚀 Proxies；provider 的 proxy 引用同映射；
  * - 删除旧 MATCH，统一追加 MATCH,🐟 Others；
- * - 重写被删除策略组的规则引用，并兼容 SUB-RULE；
+ * - 重写被删除策略组的规则引用，兼容 SUB-RULE 及 no-resolve / src 附加参数；
  * - 开启 unified-delay、tcp-concurrent 和策略选择持久化。
  */
 function main(config) {
@@ -302,12 +304,30 @@ function main(config) {
   const US_POLICY_REGEX =
     /(?:🇺🇸|美国|美國|United\s*States|America|\bUSA?\b)/i;
 
-  // 用于识别旧配置中的「国内直连」类策略组，例如“🇨🇳 国内直连”“🎯 全球直连”。
-  // 这类分组被精简掉后，引用它的规则必须回落到 DIRECT：改写成 🚀 Proxies 会把
-  // 国内流量送进代理节点，而 .cn 站点普遍拒绝境外 IP，表现为“网站打不开”。
-  // 用 \bcn\b 而不是 /cn/i，避免误伤“CN2 GIA”这类线路名。
+  // 用于识别旧配置中的「国内直连」类策略组候选，例如“🇨🇳 国内直连”“🎯 全球直连”“🧭 白名单”。
+  // 名称命中只是候选条件，还要经 isDirectPolicyName / isDirectPolicyGroup 排除
+  // “直连专线”“CN-IPLC”等线路命名；用 \bcn\b 而不是 /cn/i，避免误伤“CN2 GIA”。
   const DIRECT_POLICY_REGEX =
-    /(?:国内|大陆|境内|直连|domestic|mainland|direct|\bcn\b)/i;
+    /(?:国内|大陆|境内|直连|domestic|mainland|direct|\bcn\b|白名单|绕过|不代理|不走代理|跳过代理|bypass|no-?proxy|中国|\bchina\b)/i;
+
+  // 强国内直连语义：即使组内没有字面 DIRECT 成员（如纯 provider 的国内直连组）也可判定为直连。
+  const STRONG_DIRECT_POLICY_REGEX =
+    /(?:国内|大陆|境内|白名单|不代理|不走代理|domestic|mainland|中国|\bchina\b)/i;
+
+  // 线路/中转命名排除词：「直连」或「CN」与这些词同时出现时，多为代理专线或入口而非直连分流。
+  const DIRECT_LINE_EXCLUDE_REGEX =
+    /(?:专线|线路|中转|隧道|iplc|iepl)/i;
+
+  // 用于识别订阅中的 ChatGPT/OpenAI 专用策略组，统一归入 🇺🇸 US（香港等节点常被 OpenAI 拒绝）。
+  const CHATGPT_POLICY_REGEX = /(?:chatgpt|openai)/i;
+
+  // 通用代理/手动选择/兜底类分组命名：即使首位恰好是 DIRECT，也不按「默认直连的服务组」推断为 DIRECT。
+  const PROXY_SELECTOR_NAME_REGEX =
+    /(?:节点|手动|切换|代理|选择|机场|加速|专线|漏网|proxy|select|airport|final)/i;
+
+  // 国内规则集（rule-provider 键名）常见命名，用于策略被改写进代理组后拉回 DIRECT。
+  const CN_RULE_SET_NAME_REGEX =
+    /^(?:cn|china|direct|domestic|(?:china|chn|cn)[-_]?domains?)$/i;
 
   // 用于识别订阅中的前置/中转/跳板分组。
   // 名称命中只是弱证据：还会要求该分组没有被任何规则引用，
@@ -409,17 +429,20 @@ function main(config) {
     return value.trim().toUpperCase();
   }
 
+  // 剥离末尾附加参数（no-resolve、src，可同时多个、顺序不限），原样保留后缀以便无损拼回。
+  // 否则 IP-CIDR,...,策略,src 会把 src 当成策略名，真正的已删除分组名残留在规则里导致内核拒载。
   function stripNoResolve(rule) {
     let value = rule.trim();
-    let suffix = "";
-    const noResolveRegex = /,\s*no-resolve\s*$/i;
+    const suffixParts = [];
+    const paramRegex = /,\s*(?:no-resolve|src)\s*$/i;
 
-    if (noResolveRegex.test(value)) {
-      value = value.replace(noResolveRegex, "");
-      suffix = ",no-resolve";
+    while (paramRegex.test(value)) {
+      const index = value.lastIndexOf(",");
+      suffixParts.unshift(value.slice(index));
+      value = value.slice(0, index);
     }
 
-    return { value, suffix };
+    return { value: value.trim(), suffix: suffixParts.join("") };
   }
 
   // 从普通路由规则最右侧读取策略名；SUB-RULE 的语法是
@@ -516,6 +539,26 @@ function main(config) {
   });
   const relayGroupNames = new Set(relayGroups.map((group) => group.name));
 
+  // 前置分组在其成员列表里引用到的其他分组（递归）需一并保留为辅助分组，否则引用悬空。
+  // 在计算内置包装组之前先确定完整的辅助分组集合，确保保留组绝不会被误判为待删除包装组，
+  // 保证重复执行覆写时前置/辅助分组结构保持幂等。
+  const auxGroupNames = new Set();
+  (function collectAuxGroupNames(fromGroupNames) {
+    for (const groupName of fromGroupNames) {
+      const group = groupMap.get(groupName);
+      if (!group) continue;
+
+      const members = Array.isArray(group.proxies) ? group.proxies : [];
+      for (const member of members) {
+        if (typeof member !== "string" || !groupMap.has(member)) continue;
+        if (auxGroupNames.has(member) || relayGroupNames.has(member)) continue;
+
+        auxGroupNames.add(member);
+        collectAuxGroupNames([member]);
+      }
+    }
+  })(relayGroups.map((group) => group.name));
+
   // 前置节点仅作为入口使用，不作为出口出现在四个固定分组中。
   // 递归遍历嵌套策略组，避免入口节点经辅助组引用后又混入出口组。
   const relayNodeNames = new Set();
@@ -590,8 +633,10 @@ function main(config) {
   }
 
   // 仅包装内置策略的分组会被删除，规则引用它们时直接改写为解析出的内置策略。
+  // 保留的前置/辅助分组不参与此判定：否则空成员辅助组补占位策略后二次执行会被重新吞掉。
   const builtinWrapperByName = new Map();
   for (const group of originalGroups) {
+    if (relayGroupNames.has(group.name) || auxGroupNames.has(group.name)) continue;
     const target = resolveBuiltinOnly(group.name);
     if (target) builtinWrapperByName.set(group.name, target);
   }
@@ -626,6 +671,40 @@ function main(config) {
     return result;
   }
 
+  // 递归判断分组（含嵌套分组）的成员中是否包含 DIRECT 出口。
+  function groupHasDirectMember(groupName, visiting = new Set()) {
+    if (groupName === "DIRECT") return true;
+    if (visiting.has(groupName)) return false;
+
+    const group = groupMap.get(groupName);
+    if (!group) return false;
+
+    const nextVisiting = new Set(visiting);
+    nextVisiting.add(groupName);
+
+    const members = Array.isArray(group.proxies) ? group.proxies : [];
+    return members.some((member) =>
+      groupHasDirectMember(member, nextVisiting)
+    );
+  }
+
+  // 未给出分组对象时的字符串级直连判断：强国内语义直接认，弱「直连/CN/绕过」排除线路命名。
+  function isDirectPolicyName(name) {
+    if (typeof name !== "string" || !DIRECT_POLICY_REGEX.test(name)) {
+      return false;
+    }
+    if (STRONG_DIRECT_POLICY_REGEX.test(name)) return true;
+    return !DIRECT_LINE_EXCLUDE_REGEX.test(name);
+  }
+
+  // 已知分组的直连判断：弱「直连/direct/CN」命名还要求组内确有 DIRECT 出口，
+  // 防止「直连专线」「CN-IPLC」这类只含代理节点的线路组被误判为直连。
+  function isDirectPolicyGroup(group) {
+    if (!group || !isDirectPolicyName(group.name)) return false;
+    if (STRONG_DIRECT_POLICY_REGEX.test(group.name)) return true;
+    return groupHasDirectMember(group.name);
+  }
+
   function detectAirportGroup() {
     if (MANUAL_AIRPORT_GROUP) return MANUAL_AIRPORT_GROUP;
 
@@ -640,7 +719,10 @@ function main(config) {
       // 订阅里国内规则往往比主分组被引用得更多（GEOIP,CN、各类国内域名各一条），
       // 若按引用次数评分就会把“🎯 全球直连”误判成机场主分组，
       // 随后所有国内规则被改写成 🚀 Proxies，表现为 .cn 网站全部打不开。
-      if (DIRECT_POLICY_REGEX.test(group.name)) continue;
+      if (isDirectPolicyGroup(group)) continue;
+
+      // ChatGPT/OpenAI 专用分组归入 🇺🇸 US，不参与机场总分组评分。
+      if (CHATGPT_POLICY_REGEX.test(group.name)) continue;
 
       const reachableCount = collectReachableNodes(group.name).size;
       const providerCount = Array.isArray(group.use)
@@ -692,7 +774,8 @@ function main(config) {
         policy === OTHERS_GROUP ||
         relayGroupNames.has(policy) ||
         builtinWrapperByName.has(policy) ||
-        DIRECT_POLICY_REGEX.test(policy) ||
+        isDirectPolicyName(policy) ||
+        CHATGPT_POLICY_REGEX.test(policy) ||
         nodeNameSet.has(policy)
       ) {
         continue;
@@ -826,20 +909,23 @@ function main(config) {
   function sanitizeMembers(members) {
     if (!Array.isArray(members)) return [];
 
-    // 只保留仍存在的节点和其他分组，并剔除内置策略及其包装组（如“关闭”→DIRECT）：
-    // 它们在 url-test 里测速无意义且延迟最低，会永远胜出。
+    // 只保留真实节点和已确认保留的前置/辅助分组：
+    // 剔除 DIRECT/REJECT 等内置策略、被删除的包装组与已删除的其它原分组，
+    // 确保保留下来的成员在最终 proxy-groups / proxies 中全部真实存在，且二次执行结果不变。
     return members.filter(
       (member) =>
         typeof member === "string" &&
         !BUILTIN_POLICIES.has(member) &&
-        !builtinWrapperByName.has(member) &&
-        (nodeNameSet.has(member) || groupMap.has(member))
+        (nodeNameSet.has(member) ||
+          relayGroupNames.has(member) ||
+          auxGroupNames.has(member))
     );
   }
 
   // 关键：成员为空时绝不能补 DIRECT。DIRECT 延迟最低，url-test 会永远选中它，
   // 依赖该分组的 dialer-proxy 链会被静默降级为「直连」——只允许入口访问的
   // 出口节点会全部超时，或者本机 IP 被直接暴露给出口。
+  // 空成员占位用 REJECT（与 🇺🇸 US 空组一致）：失败关闭而不静默直连，也不参与测速胜出。
   const relayUrlTestGroups = relayGroups.map((group) => {
     const members = sanitizeMembers(group.proxies);
     const useProviders = (Array.isArray(group.use) ? group.use : []).filter(
@@ -852,15 +938,16 @@ function main(config) {
     );
 
     // 没有任何可用入口节点：降级为可手动查看/切换的 select，而不是生成空组，
-    // 也绝不改建成 url-test——那种情况下 DIRECT 延迟最低会永远胜出，
-    // 依赖该分组的 dialer-proxy 链会被静默降级为「直连」。
+    // 也绝不改建成 url-test 或填入 DIRECT——避免链式代理被静默降级为直连。
     if (members.length === 0 && useProviders.length === 0 && !includeAll) {
-      return {
+      const fallback = {
         ...group,
         type: "select",
-        proxies: ["DIRECT"],
+        proxies: ["REJECT"],
         hidden: RELAY_GROUP_HIDDEN
       };
+      delete fallback.use;
+      return fallback;
     }
 
     const next = {
@@ -897,74 +984,64 @@ function main(config) {
     return next;
   });
 
-  // 前置分组引用到的其他分组（如专用跳板子组）需一并保留，否则引用悬空。
+  // 前置分组引用到的辅助分组（auxGroupNames 已在第四章预先确定）一并输出。
   // 隐藏的 select 组在客户端里不可见也就无法切换，会永远停在第一个成员，
-  // 因此把 select 类型的辅助组改建为 url-test，让内核按延迟自动选择。
-  const auxGroupNames = new Set();
+  // 因此把非空的 select 类型辅助组改建为 url-test，让内核按延迟自动选择。
   const auxGroups = [];
-  (function collectAuxGroups(members) {
-    for (const member of members) {
-      if (auxGroupNames.has(member) || relayGroupNames.has(member)) continue;
-      // 仅包装内置策略的分组会被删除，引用已由其规则改写承担，不再保留。
-      if (builtinWrapperByName.has(member)) continue;
+  for (const name of auxGroupNames) {
+    const target = groupMap.get(name);
+    if (!target) continue;
 
-      const target = groupMap.get(member);
-      if (!target) continue;
+    const auxMembers = sanitizeMembers(target.proxies);
+    const auxUse = (Array.isArray(target.use) ? target.use : []).filter(
+      (providerName) => providerNames.includes(providerName)
+    );
+    const includeAll = Boolean(
+      target["include-all"] ||
+        target["include-all-proxies"] ||
+        target["include-all-providers"]
+    );
 
-      auxGroupNames.add(member);
+    const next = { ...target, hidden: true };
 
-      const auxMembers = sanitizeMembers(target.proxies);
-      const auxUse = (Array.isArray(target.use) ? target.use : []).filter(
-        (providerName) => providerNames.includes(providerName)
-      );
-      const includeAll = Boolean(
-        target["include-all"] ||
-          target["include-all-proxies"] ||
-          target["include-all-providers"]
-      );
-
-      const next = { ...target, hidden: true };
-
-      if (auxMembers.length === 0 && auxUse.length === 0 && !includeAll) {
-        // 没有可用成员：同样降级为可手动切换的 select，避免生成空组或自动直连。
-        next.type = "select";
-        next.proxies = ["DIRECT"];
-        delete next.use;
+    if (auxMembers.length === 0 && auxUse.length === 0 && !includeAll) {
+      // 没有可用成员：同样降级为 select 并以 REJECT 占位，避免生成空组或自动直连。
+      next.type = "select";
+      next.proxies = ["REJECT"];
+      delete next.use;
+    } else {
+      if (auxMembers.length > 0) {
+        next.proxies = auxMembers;
       } else {
-        if (auxMembers.length > 0) {
-          next.proxies = auxMembers;
-        } else {
-          delete next.proxies;
-        }
-
-        if (auxUse.length > 0) {
-          next.use = auxUse;
-        } else {
-          delete next.use;
-        }
-
-        if (!next.type || next.type === "select") {
-          next.type = "url-test";
-          next.url = next.url || RELAY_HEALTH_CHECK_URL;
-          next.interval = next.interval || RELAY_HEALTH_CHECK_INTERVAL;
-          next.timeout = next.timeout || HEALTH_CHECK_TIMEOUT;
-          next["expected-status"] =
-            next["expected-status"] !== undefined
-              ? next["expected-status"]
-              : HEALTH_CHECK_EXPECTED_STATUS;
-          next.tolerance =
-            typeof next.tolerance === "number"
-              ? next.tolerance
-              : RELAY_URL_TEST_TOLERANCE;
-          next["max-failed-times"] = HEALTH_CHECK_MAX_FAILED_TIMES;
-          next.lazy = true;
-        }
+        delete next.proxies;
       }
 
-      auxGroups.push(next);
-      collectAuxGroups(Array.isArray(target.proxies) ? target.proxies : []);
+      if (auxUse.length > 0) {
+        next.use = auxUse;
+      } else {
+        delete next.use;
+      }
+
+      if (!next.type || next.type === "select") {
+        next.type = "url-test";
+        next.url = next.url || RELAY_HEALTH_CHECK_URL;
+        next.interval = next.interval || RELAY_HEALTH_CHECK_INTERVAL;
+        next.timeout = next.timeout || HEALTH_CHECK_TIMEOUT;
+        next["expected-status"] =
+          next["expected-status"] !== undefined
+            ? next["expected-status"]
+            : HEALTH_CHECK_EXPECTED_STATUS;
+        next.tolerance =
+          typeof next.tolerance === "number"
+            ? next.tolerance
+            : RELAY_URL_TEST_TOLERANCE;
+        next["max-failed-times"] = HEALTH_CHECK_MAX_FAILED_TIMES;
+        next.lazy = true;
+      }
     }
-  })(relayUrlTestGroups.flatMap((group) => group.proxies || []));
+
+    auxGroups.push(next);
+  }
 
   // 强制只保留四个固定策略组，外加识别到的前置/中转分组及其引用的子分组。
   config["proxy-groups"] = [
@@ -993,6 +1070,62 @@ function main(config) {
     return `${value.slice(0, index)},${newPolicy}${suffix}`;
   }
 
+  // 判断分组的首个成员是否代表 DIRECT（直接或经纯 DIRECT 包装组/国内直连子组间接引用）。
+  function firstMemberIsDirect(group) {
+    const members = Array.isArray(group && group.proxies) ? group.proxies : [];
+    if (members.length === 0) return false;
+
+    const first = members[0];
+    if (first === "DIRECT") return true;
+    if (builtinWrapperByName.get(first) === "DIRECT") return true;
+
+    const firstGroup = groupMap.get(first);
+    return Boolean(firstGroup && isDirectPolicyGroup(firstGroup));
+  }
+
+  // 计算已删除原分组的统一替代策略，尽量保留原分组的首选出口意图。
+  function resolveDeletedGroupPolicy(group) {
+    const name = group.name;
+
+    // 机场主分组（含 MANUAL_AIRPORT_GROUP 手动指定）始终代表代理出口。
+    if (airportGroupName && name === airportGroupName) return NODE_GROUP;
+
+    // ChatGPT/OpenAI 专用组沿用脚本约定走 🇺🇸 US；美国类分组同样归入 🇺🇸 US。
+    if (CHATGPT_POLICY_REGEX.test(name) || US_POLICY_REGEX.test(name)) {
+      return US_GROUP;
+    }
+
+    // 名称/成员明确属于国内直连的组回落 DIRECT。
+    if (isDirectPolicyGroup(group)) return "DIRECT";
+
+    // 与 B 站同构的「默认直连服务专用组」：凡首位是 DIRECT、名称又不是通用节点选择的分组
+    // （如 [DIRECT, 🚀 节点选择] 的爱奇艺/腾讯视频/Apple/Steam 组），删除后规则改写为 DIRECT，
+    // 保留原分组的默认直连行为，而不是改送 🚀 Proxies 走境外节点触发地区限制。
+    // 通用代理选择组（名称含节点/选择/手动/代理/漏网等）不按此推断，仍走 NODE_GROUP。
+    const directCapableType =
+      group.type === undefined ||
+      group.type === "select" ||
+      group.type === "url-test" ||
+      group.type === "fallback";
+    if (
+      directCapableType &&
+      !PROXY_SELECTOR_NAME_REGEX.test(name) &&
+      firstMemberIsDirect(group)
+    ) {
+      return "DIRECT";
+    }
+
+    // 其余已删除分组（流媒体解锁、手动切换等默认走代理的组）改写为 🚀 Proxies。
+    return NODE_GROUP;
+  }
+
+  const deletedGroupPolicyByName = new Map();
+  for (const group of originalGroups) {
+    if (relayGroupNames.has(group.name) || auxGroupNames.has(group.name)) continue;
+    if (builtinWrapperByName.has(group.name)) continue;
+    deletedGroupPolicyByName.set(group.name, resolveDeletedGroupPolicy(group));
+  }
+
   function resolveOldPolicy(policy) {
     // 内置策略、静态真实节点、四个新策略组和保留的前置/辅助分组保持不变。
     if (
@@ -1013,22 +1146,25 @@ function main(config) {
       return builtinWrapperByName.get(policy);
     }
 
-    // 原机场总策略组统一改为“🚀 Proxies”。
+    // 已知原分组的统一删除映射（机场主分组、美国组、ChatGPT 组、国内直连组、默认直连服务组等）。
+    if (deletedGroupPolicyByName.has(policy)) {
+      return deletedGroupPolicyByName.get(policy);
+    }
+
+    // 以下处理未出现在 proxy-groups 中的策略名（如规则引用了未列出的分组或 provider 内分组）。
     if (airportGroupName && policy === airportGroupName) {
       return NODE_GROUP;
     }
 
-    // 原美国类策略组改为新的“🇺🇸 US”。
-    if (US_POLICY_REGEX.test(policy)) {
+    if (CHATGPT_POLICY_REGEX.test(policy) || US_POLICY_REGEX.test(policy)) {
       return US_GROUP;
     }
 
-    // 国内直连类分组被精简掉后，引用它的规则回落到 DIRECT。
-    if (DIRECT_POLICY_REGEX.test(policy)) {
+    if (isDirectPolicyName(policy)) {
       return "DIRECT";
     }
 
-    // 引用已删除原策略组的规则改为“🚀 Proxies”。
+    // 已知曾存在的原分组绝不原样保留（避免引用悬空导致内核拒载）。
     if (originalGroupNames.has(policy)) {
       return NODE_GROUP;
     }
@@ -1052,7 +1188,7 @@ function main(config) {
     return index < 0 ? "" : value.slice(index + 1).trim();
   }
 
-  // 国内归属 / 国内域名规则：GEOIP,CN、GEOSITE,cn 以及 .cn 后缀。
+  // 国内归属 / 国内域名 / 国内规则集规则：GEOIP,CN、GEOSITE,cn、.cn 后缀及常见直连规则集。
   function isCnRouteRule(rule) {
     if (isCnGeoRule(rule)) return true;
     if (typeof rule !== "string") return false;
@@ -1063,6 +1199,9 @@ function main(config) {
 
     if (type === "DOMAIN-SUFFIX") {
       return payload === "cn" || payload.endsWith(".cn");
+    }
+    if (type === "RULE-SET") {
+      return CN_RULE_SET_NAME_REGEX.test(payload);
     }
     return false;
   }
@@ -1211,10 +1350,12 @@ function main(config) {
 
     if (type === "GEOIP" || type === "SRC-GEOIP") return payload === "cn";
     if (type === "GEOSITE") {
+      // 支持 GEOSITE 带属性写法（如 cn@cn），@ 前的主标签仍是 cn。
+      const basePayload = payload.split("@")[0];
       return (
-        payload === "cn" ||
-        payload === "geolocation-cn" ||
-        payload === "tld-cn"
+        basePayload === "cn" ||
+        basePayload === "geolocation-cn" ||
+        basePayload === "tld-cn"
       );
     }
     return false;
@@ -1318,18 +1459,10 @@ function main(config) {
     if (!provider || typeof provider !== "object") continue;
     if (provider.type !== "http") continue;
 
-    // 订阅已指定 proxy 时尊重原设置，但若指向已被删除的原分组，改写为保留策略。
+    // 订阅已指定 proxy 时尊重原设置；若指向已删除的原分组，按与路由规则一致的映射改写
+    // （如直连组 → DIRECT、美国组 → 🇺🇸 US），避免国内规则集下载被强制改走代理。
     if (typeof provider.proxy === "string" && provider.proxy) {
-      const target = provider.proxy;
-      if (builtinWrapperByName.has(target)) {
-        provider.proxy = builtinWrapperByName.get(target);
-      } else if (
-        originalGroupNames.has(target) &&
-        !relayGroupNames.has(target) &&
-        !auxGroupNames.has(target)
-      ) {
-        provider.proxy = NODE_GROUP;
-      }
+      provider.proxy = resolveOldPolicy(provider.proxy);
       continue;
     }
 
@@ -1345,21 +1478,12 @@ function main(config) {
   // ========================
 
   // 部分订阅会为代理集合指定 proxy；若它指向已被删除的原分组，
-  // 改写为保留策略，避免 provider 下载时引用悬空。
+  // 按统一映射改写为保留策略，避免引用悬空或直连下载被误改走代理。
   for (const provider of Object.values(providers)) {
     if (!provider || typeof provider !== "object") continue;
     if (typeof provider.proxy !== "string" || !provider.proxy) continue;
 
-    const target = provider.proxy;
-    if (builtinWrapperByName.has(target)) {
-      provider.proxy = builtinWrapperByName.get(target);
-    } else if (
-      originalGroupNames.has(target) &&
-      !relayGroupNames.has(target) &&
-      !auxGroupNames.has(target)
-    ) {
-      provider.proxy = NODE_GROUP;
-    }
+    provider.proxy = resolveOldPolicy(provider.proxy);
   }
 
   // 关闭 IPv6，避免本地、路由器或机场 IPv6 不稳定导致连接异常。
