@@ -28,6 +28,8 @@
  *   避免漏掉具体域名的 .cn 站点穿透 GEOIP 后落到 🐟 Others（被选成代理时走境外出口）；
  * - EXTRA_DIRECT_DOMAINS 中的域名置顶 DIRECT：直连正常但经境外代理出口被目标站
  *   拦截、限流或 TLS 握手超时的非 .cn 站点，不再落入 🐟 Others 走代理；
+ * - 大陆 B 站主站/API/CDN 与 PCDN 域名/关键词同样置顶 DIRECT，避免专用分组被精简
+ *   或 .com/.net 域名穿透 GEOIP,CN(no-resolve) 后走代理，导致视频/图片/直播加载失败；
  * - 删除旧 MATCH，统一追加 MATCH,🐟 Others；
  * - 重写被删除策略组的规则引用，并兼容 SUB-RULE；
  * - 开启 unified-delay、tcp-concurrent 和策略选择持久化。
@@ -134,7 +136,95 @@ function main(config) {
   // 同一产品的主站与 API 子域名建议保持同一出口，避免会话/Cookie 校验的来源 IP 不一致。
   const EXTRA_DIRECT_DOMAINS = [
     // Sonovault：主站 Cloudflare、API 直连 Hetzner 均正常，代理出口访问 api 子域 TLS 超时
-    "sonovault.now"
+    "sonovault.now",
+
+    // ---- 哔哩哔哩（大陆站）----
+    // 必须显式置顶的原因：
+    // 1. 订阅的「哔哩哔哩/Bilibili」专用分组（首位常为 DIRECT）不属于纯内置包装组，
+    //    会被脚本删除并把引用它的规则改写为 🚀 Proxies（默认走境外节点）；
+    // 2. 核心域名多为 .com/.net/.tv，不命中 .cn 兜底；当订阅 GEOIP,CN 带 no-resolve 时，
+    //    域名请求跳过 DNS 解析直接穿透 GEOIP,CN，落到 MATCH,🐟 Others 走代理；
+    // 3. B 站会拒绝/限流境外机房 IP（412 风控、-352、地区限制、CDN 403/超时），
+    //    且主站、API 与播放地址来源 IP 不一致也会触发校验失败。
+    // 主站 / API / 短链
+    "bilibili.com",
+    "bilibili.cn",
+    "bilibili.cc",
+    "bilibili.net",
+    "bilibili.co",
+    "biliapi.net",
+    "biliapi.com",
+    "b23.tv",
+    "acg.tv",
+    "acgvideo.com",
+
+    // 视频 / 图片 / 静态资源 CDN（含 mcdn 与 upos 全部子域）
+    "bilivideo.com",
+    "bilivideo.cn",
+    "bilivideo.net",
+    "hdslb.com",
+    "hdslb.org",
+    "hdslb.net",
+    "biliimg.com",
+    "bilicdn1.com",
+    "bilicdn2.com",
+    "bilicdn3.com",
+    "bilicdn4.com",
+    "bilicdn5.com",
+    "mincdn.com",
+    "maoercdn.com",
+
+    // 支付 / 游戏 / 漫画 / 社区与猫耳（仅大陆域名）
+    "bilibilipay.com",
+    "bilibilipay.cn",
+    "biligame.com",
+    "biligame.cn",
+    "biligame.net",
+    "biligame.co",
+    "bilibiligame.cn",
+    "bilibiligame.co",
+    "bilibiligame.net",
+    "bilicomic.com",
+    "bilicomics.com",
+    "bili22.cn",
+    "bili23.cn",
+    "bili33.cn",
+    "bili2233.cn",
+    "animetamashi.cn",
+    "animetamashi.com",
+    "anitama.cn",
+    "anitama.net",
+    "bigfun.cn",
+    "bigfunapp.cn",
+    "biligo.com",
+    "huasheng.cn",
+    "updream.cn",
+    "im9.com",
+    "yo9.com",
+    "maoer.com",
+    "missevan.com",
+
+    // B 站 PCDN 固定后缀（第三方/非 .cn 后缀，代理常拦截其 8082/4483 等端口或 Referer 校验失败）
+    // mcdn.bilivideo.* 与 *.bilivideo.* 带 302 的子域已被上方 bilivideo.* 覆盖；
+    // mountaintoys.cn 虽属 .cn，显式列入可在规则最前面拦截并清除订阅中的同名冲突规则。
+    "szbdyd.com",
+    "ahdohpiechei.com",
+    "bvmlt.top",
+    "nexusedgeio.com",
+    "yirujs.com",
+    "mountaintoys.cn"
+  ];
+
+  // 刻意排除 B 站国际版/海外专属域名（v2fly 标记 @!cn）：bilibili.tv、biliintl.com、
+  // biliintl.co、dreamcast.hk、bstarstatic.com 及 Akamai 海外镜像，不强制直连，保留订阅原分流。
+
+  // 额外强制直连的域名关键词（按 DOMAIN-KEYWORD 匹配），同样置顶并按键去重。
+  // 用于 B 站 PCDN 中以公共标识出现的临时调度域名（单个 label 内带 302 的
+  // *.bilivideo.com/.cn/.net 已由上方 bilivideo.* 后缀完整覆盖，无需重复正则）。
+  const EXTRA_DIRECT_KEYWORDS = [
+    // B 站 PCDN 调度域名关键词
+    "302kodo",
+    "302ppio"
   ];
 
   // 常用国外网站的主站域名，统一走 🚀 Proxies，便于集中管理主力出口。
@@ -1034,6 +1124,11 @@ function main(config) {
     (domain) => `DOMAIN-SUFFIX,${domain},DIRECT`
   );
 
+  // 额外指定直连的域名关键词：置顶 DIRECT，覆盖 B 站 PCDN 等随机前缀域名。
+  const extraDirectKeywordRules = EXTRA_DIRECT_KEYWORDS.map(
+    (keyword) => `DOMAIN-KEYWORD,${keyword},DIRECT`
+  );
+
   // 国内顶级后缀兜底直连（如 .cn）：紧跟在 gfw 规则集之后，GEOIP,CN 与 MATCH 之前。
   // 兼容客户端把订阅规则展开成具体域名后丢失 DOMAIN-SUFFIX,cn / GEOSITE,cn 的情况。
   const cnTldDirectRules = CN_DIRECT_SUFFIXES.map((suffix) =>
@@ -1128,6 +1223,7 @@ function main(config) {
   const forcedRules = [
     ...cnAiDirectRules,
     ...extraDirectRules,
+    ...extraDirectKeywordRules,
     ...chatgptRules,
     ...speedTestRules,
     ...ipCheckRules,
@@ -1157,6 +1253,7 @@ function main(config) {
   config.rules = [
     ...cnAiDirectRules,
     ...extraDirectRules,
+    ...extraDirectKeywordRules,
     ...chatgptRules,
     ...speedTestRules,
     ...ipCheckRules,
